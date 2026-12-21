@@ -1,0 +1,10 @@
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.git/
+models/
+moderation.db
+*.db
+.flask_secret
+.env
