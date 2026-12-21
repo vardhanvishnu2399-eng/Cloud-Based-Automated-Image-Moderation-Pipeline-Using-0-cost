@@ -15,7 +15,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt gunicorn
+RUN pip install --no-cache-dir -r requirements.txt transformers safetensors gunicorn
 
 # Pre-download and save Falconsai/nsfw_image_detection locally inside the image
 RUN python -c "from pathlib import Path; from transformers import AutoImageProcessor, AutoModelForImageClassification; d = Path('/app/models/nsfw_image_detection'); d.mkdir(parents=True, exist_ok=True); AutoImageProcessor.from_pretrained('Falconsai/nsfw_image_detection').save_pretrained(d); AutoModelForImageClassification.from_pretrained('Falconsai/nsfw_image_detection').save_pretrained(d)"

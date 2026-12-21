@@ -2,12 +2,15 @@ from contextlib import closing
 from datetime import datetime, timezone
 from functools import wraps
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import secrets
 import sqlite3
 import threading
+import urllib.error
 from urllib.parse import urlparse
+import urllib.request
 
 import click
 from flask import (
@@ -23,16 +26,38 @@ from flask import (
     url_for,
 )
 from PIL import Image, UnidentifiedImageError
-import torch
-from transformers import AutoImageProcessor, AutoModelForImageClassification
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 
+try:
+    import torch
+    from transformers import AutoImageProcessor, AutoModelForImageClassification
+
+    HAS_LOCAL_TORCH = True
+except ImportError:
+    torch = None
+    AutoImageProcessor = None
+    AutoModelForImageClassification = None
+    HAS_LOCAL_TORCH = False
+
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "moderation.db"
-SECRET_KEY_PATH = BASE_DIR / ".flask_secret"
+IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
+STORAGE_DIR = Path("/tmp") if IS_VERCEL else BASE_DIR
+DB_PATH = STORAGE_DIR / "moderation.db"
+SECRET_KEY_PATH = STORAGE_DIR / ".flask_secret"
+
 MODEL_ID = "Falconsai/nsfw_image_detection"
 LOCAL_MODEL_DIR = BASE_DIR / "models" / "nsfw_image_detection"
+HF_ROUTER_URL = f"https://router.huggingface.co/hf-inference/models/{MODEL_ID}"
+
+
+class ModerationServiceError(Exception):
+    """Raised when remote inference configuration or upstream service fails."""
+
+    def __init__(self, message: str, status_code: int = 502):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
 
 
 def load_or_create_secret_key() -> str:
@@ -359,6 +384,30 @@ def decide_moderation(normal_score: float, nsfw_score: float) -> str:
     return "Manual Review"
 
 
+def build_moderation_result(normal_score: float, nsfw_score: float) -> dict:
+    """Format class probabilities and conservative decision consistently."""
+    if nsfw_score > normal_score:
+        predicted_label = "nsfw"
+        confidence = nsfw_score
+    else:
+        predicted_label = "normal"
+        confidence = normal_score
+
+    return {
+        "decision": decide_moderation(normal_score, nsfw_score),
+        "label": predicted_label,
+        "confidence": round(confidence, 4),
+        "scores": {
+            "normal": round(normal_score, 4),
+            "nsfw": round(nsfw_score, 4),
+        },
+        "thresholds": {
+            "approved_min_normal": APPROVED_MIN_NORMAL_CONFIDENCE,
+            "flagged_min_nsfw": FLAGGED_MIN_NSFW_CONFIDENCE,
+        },
+    }
+
+
 def run_local_moderation(image: Image.Image) -> dict:
     """Run local CPU inference with Falconsai/nsfw_image_detection on an in-memory image."""
     processor, model = get_moderation_model()
@@ -374,36 +423,85 @@ def run_local_moderation(image: Image.Image) -> dict:
         raw_label = model.config.id2label.get(idx, str(idx)).lower()
         scores[raw_label] = float(prob.item())
 
-    normal_score = scores.get("normal", 0.0)
-    nsfw_score = scores.get("nsfw", 0.0)
+    return build_moderation_result(scores.get("normal", 0.0), scores.get("nsfw", 0.0))
 
-    if nsfw_score > normal_score:
-        predicted_label = "nsfw"
-        confidence = nsfw_score
-    else:
-        predicted_label = "normal"
-        confidence = normal_score
 
-    decision = decide_moderation(normal_score, nsfw_score)
+def run_hf_inference_api(image: Image.Image) -> dict:
+    """Run moderation via Hugging Face free Inference Router when torch is unavailable (Vercel)."""
+    hf_token = (os.environ.get("HF_TOKEN") or "").strip()
+    if not hf_token:
+        raise ModerationServiceError(
+            "HF_TOKEN environment variable is not configured. Add a free Hugging Face Access Token "
+            "in your Vercel Project Settings -> Environment Variables.",
+            status_code=503,
+        )
 
-    return {
-        "decision": decision,
-        "label": predicted_label,
-        "confidence": round(confidence, 4),
-        "scores": {
-            "normal": round(normal_score, 4),
-            "nsfw": round(nsfw_score, 4),
+    buf = BytesIO()
+    image.convert("RGB").save(buf, format="JPEG", quality=92)
+    req = urllib.request.Request(
+        HF_ROUTER_URL,
+        data=buf.getvalue(),
+        headers={
+            "Authorization": f"Bearer {hf_token}",
+            "Content-Type": "image/jpeg",
         },
-        "thresholds": {
-            "approved_min_normal": APPROVED_MIN_NORMAL_CONFIDENCE,
-            "flagged_min_nsfw": FLAGGED_MIN_NSFW_CONFIDENCE,
-        },
-    }
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 503:
+            raise ModerationServiceError(
+                "The Hugging Face model is warming up. Please click Check Image again in a few seconds.",
+                status_code=503,
+            ) from exc
+        if exc.code in (401, 403):
+            raise ModerationServiceError(
+                "HF_TOKEN was rejected by Hugging Face. Check that your token has Inference Providers permission.",
+                status_code=502,
+            ) from exc
+        raise ModerationServiceError(
+            f"Hugging Face Inference API returned HTTP {exc.code}.",
+            status_code=502,
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise ModerationServiceError(
+            "Unable to reach Hugging Face Inference API.",
+            status_code=502,
+        ) from exc
+
+    if not isinstance(payload, list):
+        raise ModerationServiceError(
+            "Unexpected response format from Hugging Face Inference API.",
+            status_code=502,
+        )
+
+    scores = {}
+    for item in payload:
+        if isinstance(item, dict) and "label" in item and "score" in item:
+            scores[str(item["label"]).lower()] = float(item["score"])
+
+    if "normal" not in scores and "nsfw" not in scores:
+        raise ModerationServiceError(
+            "Hugging Face Inference API did not return normal/nsfw classification scores.",
+            status_code=502,
+        )
+
+    return build_moderation_result(scores.get("normal", 0.0), scores.get("nsfw", 0.0))
+
+
+def moderate_image(image: Image.Image) -> tuple[dict, str]:
+    """Use local PyTorch CPU inference when installed, otherwise Hugging Face Inference API."""
+    if HAS_LOCAL_TORCH and not IS_VERCEL:
+        return run_local_moderation(image), f"Local AI Moderation ({MODEL_ID})"
+    return run_hf_inference_api(image), f"Hugging Face Inference API ({MODEL_ID})"
 
 
 @app.route("/")
 def home():
-    """Render the image upload and local moderation interface."""
+    """Render the image upload and moderation interface."""
     return render_template("index.html", active_page="upload")
 
 
@@ -554,7 +652,7 @@ def api_stats():
 
 @app.route("/upload", methods=["POST"])
 def upload_image():
-    """Validate an uploaded image in memory, run local AI moderation, and log metadata to SQLite."""
+    """Validate an uploaded image in memory, run moderation, and log metadata to SQLite."""
     init_db()
 
     if "image" not in request.files:
@@ -587,22 +685,23 @@ def upload_image():
         with Image.open(BytesIO(image_bytes)) as img:
             width, height = img.size
             image_format = img.format or Path(safe_name).suffix.lstrip(".").upper()
-            moderation = run_local_moderation(img)
+            moderation, engine = moderate_image(img)
     except (UnidentifiedImageError, OSError):
         return jsonify({"error": "The selected file could not be read as a valid image."}), 400
+    except ModerationServiceError as exc:
+        return jsonify({"error": exc.message}), exc.status_code
     except Exception:
         return (
             jsonify(
                 {
                     "error": (
-                        "Local AI moderation could not process this image. Please try again."
+                        "AI image moderation could not process this image. Please try again."
                     )
                 }
             ),
             500,
         )
 
-    engine = "Local AI Moderation (Falconsai/nsfw_image_detection)"
     file_meta = {
         "filename": safe_name,
         "format": image_format,
@@ -625,8 +724,7 @@ def upload_image():
             "engine": engine,
             "aws_connected": False,
             "message": (
-                "Analyzed locally on CPU using Falconsai/nsfw_image_detection. "
-                "AWS Rekognition is not connected."
+                f"Analyzed using {engine}. AWS Rekognition is not connected."
             ),
             "record_id": record_id,
             "created_at": created_at,
