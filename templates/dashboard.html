@@ -1,0 +1,208 @@
+{% extends "base.html" %}
+
+{% block title %}Admin Dashboard — Image Moderation Pipeline{% endblock %}
+
+{% block content %}
+<section class="page-head">
+  <div>
+    <h2 class="page-heading">Admin Dashboard</h2>
+    <p class="page-subheading">
+      Live moderation statistics from your local SQLite database
+      (<code>moderation.db</code>). Local AI only—AWS Rekognition is not connected.
+    </p>
+  </div>
+  <div class="page-actions">
+    <button type="button" id="refreshStatsBtn" class="btn btn-secondary btn-sm">
+      Refresh Stats
+    </button>
+    <a href="{{ url_for('home') }}" class="btn btn-primary btn-sm">
+      Upload New Image
+    </a>
+  </div>
+</section>
+
+<!-- KPI Cards -->
+<section class="kpi-grid" aria-label="Moderation Summary Statistics">
+  <article class="kpi-card">
+    <span class="kpi-card__label">Total Images Checked</span>
+    <span id="statTotal" class="kpi-card__value">{{ stats.total }}</span>
+    <span class="kpi-card__meta">Recorded in SQLite</span>
+  </article>
+
+  <article class="kpi-card kpi-card--approved">
+    <span class="kpi-card__label">Approved Images</span>
+    <span id="statApproved" class="kpi-card__value">{{ stats.approved }}</span>
+    <span id="statApprovedPct" class="kpi-card__meta">
+      {% if stats.total > 0 %}
+        {{ "%.1f"|format((stats.approved / stats.total) * 100) }}% of total
+      {% else %}
+        0.0% of total
+      {% endif %}
+    </span>
+  </article>
+
+  <article class="kpi-card kpi-card--flagged">
+    <span class="kpi-card__label">Flagged Images</span>
+    <span id="statFlagged" class="kpi-card__value">{{ stats.flagged }}</span>
+    <span id="statFlaggedPct" class="kpi-card__meta">
+      {% if stats.total > 0 %}
+        {{ "%.1f"|format((stats.flagged / stats.total) * 100) }}% of total
+      {% else %}
+        0.0% of total
+      {% endif %}
+    </span>
+  </article>
+
+  <article class="kpi-card kpi-card--review">
+    <span class="kpi-card__label">Manual Review</span>
+    <span id="statManualReview" class="kpi-card__value">{{ stats.manual_review }}</span>
+    <span id="statManualReviewPct" class="kpi-card__meta">
+      {% if stats.total > 0 %}
+        {{ "%.1f"|format((stats.manual_review / stats.total) * 100) }}% of total
+      {% else %}
+        0.0% of total
+      {% endif %}
+    </span>
+  </article>
+</section>
+
+<!-- Chart + Recent Activity -->
+<div class="dashboard-grid">
+  <section class="card" aria-labelledby="chart-heading">
+    <div class="card-header">
+      <div>
+        <h3 id="chart-heading" class="card-title">Moderation Decision Breakdown</h3>
+        <p class="card-subtitle">Real distribution across Approved, Manual Review, and Flagged</p>
+      </div>
+    </div>
+    <div class="card-body">
+      <div class="chart-layout">
+        <div class="donut-wrap">
+          <svg
+            id="moderationChart"
+            class="donut-svg"
+            viewBox="0 0 180 180"
+            role="img"
+            aria-label="Moderation decisions chart"
+          >
+            <circle class="donut-track" cx="90" cy="90" r="64"></circle>
+            <circle id="arcApproved" class="donut-seg donut-seg--approved" cx="90" cy="90" r="64"></circle>
+            <circle id="arcReview" class="donut-seg donut-seg--review" cx="90" cy="90" r="64"></circle>
+            <circle id="arcFlagged" class="donut-seg donut-seg--flagged" cx="90" cy="90" r="64"></circle>
+          </svg>
+          <div class="donut-center">
+            <span id="chartTotalValue" class="donut-center__num">{{ stats.total }}</span>
+            <span class="donut-center__label">Checked</span>
+          </div>
+        </div>
+
+        <div class="chart-legend">
+          <div class="legend-row">
+            <div class="legend-row__top">
+              <span class="legend-name">
+                <span class="legend-dot legend-dot--approved"></span>
+                Approved
+              </span>
+              <span id="legendApproved" class="legend-val">{{ stats.approved }}</span>
+            </div>
+            <div class="bar-track">
+              <div id="barApproved" class="bar-fill bar-fill--approved"></div>
+            </div>
+          </div>
+
+          <div class="legend-row">
+            <div class="legend-row__top">
+              <span class="legend-name">
+                <span class="legend-dot legend-dot--review"></span>
+                Manual Review
+              </span>
+              <span id="legendReview" class="legend-val">{{ stats.manual_review }}</span>
+            </div>
+            <div class="bar-track">
+              <div id="barReview" class="bar-fill bar-fill--review"></div>
+            </div>
+          </div>
+
+          <div class="legend-row">
+            <div class="legend-row__top">
+              <span class="legend-name">
+                <span class="legend-dot legend-dot--flagged"></span>
+                Flagged
+              </span>
+              <span id="legendFlagged" class="legend-val">{{ stats.flagged }}</span>
+            </div>
+            <div class="bar-track">
+              <div id="barFlagged" class="bar-fill bar-fill--flagged"></div>
+            </div>
+          </div>
+
+          <p id="chartEmptyNote" class="chart-empty-note" {% if stats.total > 0 %}hidden{% endif %}>
+            No moderation checks recorded yet. Upload and check an image to populate real chart data.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" aria-labelledby="recent-heading">
+    <div class="card-header">
+      <div>
+        <h3 id="recent-heading" class="card-title">Recent Moderation Activity</h3>
+        <p class="card-subtitle">Latest checks logged in SQLite (metadata only—images stay private)</p>
+      </div>
+      <a href="{{ url_for('history') }}" class="btn btn-secondary btn-sm">
+        Full History
+      </a>
+    </div>
+
+    <div class="card-body card-body--flush">
+      <div id="recentEmpty" class="table-empty" {% if recent_activity %}hidden{% endif %}>
+        <p>No moderation activity found in SQLite yet.</p>
+        <a href="{{ url_for('home') }}" class="btn btn-primary btn-sm">Check Your First Image</a>
+      </div>
+
+      <div id="recentTableWrap" class="table-scroll" {% if not recent_activity %}hidden{% endif %}>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>File</th>
+              <th>Label</th>
+              <th>Confidence</th>
+              <th>Decision</th>
+              <th>Time (UTC)</th>
+            </tr>
+          </thead>
+          <tbody id="recentActivityBody">
+            {% for row in recent_activity %}
+            <tr>
+              <td>
+                <div class="cell-primary">{{ row.filename }}</div>
+                <div class="cell-sub">{{ row.image_format }} • {{ row.width }}×{{ row.height }}</div>
+              </td>
+              <td><code>{{ row.label }}</code></td>
+              <td>{{ "%.1f"|format(row.confidence * 100) }}%</td>
+              <td>
+                {% if row.decision == 'Approved' %}
+                  <span class="badge badge-verified">Approved</span>
+                {% elif row.decision == 'Flagged' %}
+                  <span class="badge badge-flagged">Flagged</span>
+                {% else %}
+                  <span class="badge badge-ready">Manual Review</span>
+                {% endif %}
+              </td>
+              <td class="cell-sub">{{ row.created_at }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script id="dashboardStatsData" type="application/json">{{ stats | tojson }}</script>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+{% endblock %}

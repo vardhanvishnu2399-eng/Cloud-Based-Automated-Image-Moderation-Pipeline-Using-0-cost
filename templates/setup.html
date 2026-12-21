@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+
+{% block title %}First-Time Admin Setup — Image Moderation Pipeline{% endblock %}
+
+{% block content %}
+<div class="login-wrap">
+  <section class="card login-card" aria-labelledby="setup-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="setup-heading" class="card-title">First-Time Admin Setup</h2>
+        <p class="card-subtitle">
+          Choose your first admin username and password. This page locks permanently once created.
+        </p>
+      </div>
+      <span class="badge badge-ready">One-Time Setup</span>
+    </div>
+
+    <div class="card-body">
+      {% if error_message %}
+        <div class="alert alert-error login-alert" role="alert">
+          {{ error_message }}
+        </div>
+      {% endif %}
+
+      <div class="alert alert-info login-alert">
+        Your password will be securely hashed before saving to SQLite (<code>moderation.db</code>).
+        No default password is used.
+      </div>
+
+      <form method="post" action="{{ url_for('setup_first_admin') }}" class="login-form" novalidate>
+        <div class="form-group">
+          <label for="username" class="form-label">Choose Admin Username (min 3 characters)</label>
+          <input
+            type="text"
+            id="username"
+            name="username"
+            class="form-input"
+            autocomplete="username"
+            minlength="3"
+            required
+            autofocus
+            placeholder="e.g. admin"
+          />
+        </div>
+
+        <div class="form-group">
+          <label for="password" class="form-label">Choose Password (min 8 characters)</label>
+          <input
+            type="password"
+            id="password"
+            name="password"
+            class="form-input"
+            autocomplete="new-password"
+            minlength="8"
+            required
+            placeholder="Enter a strong password"
+          />
+        </div>
+
+        <div class="form-group">
+          <label for="confirm_password" class="form-label">Confirm Password</label>
+          <input
+            type="password"
+            id="confirm_password"
+            name="confirm_password"
+            class="form-input"
+            autocomplete="new-password"
+            minlength="8"
+            required
+            placeholder="Re-enter your password"
+          />
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-full">
+          Create First Admin Account
+        </button>
+      </form>
+    </div>
+  </section>
+</div>
+{% endblock %}

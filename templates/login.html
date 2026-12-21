@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+
+{% block title %}Admin Login — Image Moderation Pipeline{% endblock %}
+
+{% block content %}
+<div class="login-wrap">
+  <section class="card login-card" aria-labelledby="login-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="login-heading" class="card-title">Admin Login</h2>
+        <p class="card-subtitle">
+          Sign in to access the Admin Dashboard and Moderation History
+        </p>
+      </div>
+      <span class="badge badge-idle">Protected</span>
+    </div>
+
+    <div class="card-body">
+      {% with messages = get_flashed_messages(with_categories=true) %}
+        {% if messages %}
+          {% for category, message in messages %}
+            <div
+              class="alert {% if category == 'warning' %}alert-warning{% else %}alert-info{% endif %} login-alert"
+              role="status"
+            >
+              {{ message }}
+            </div>
+          {% endfor %}
+        {% endif %}
+      {% endwith %}
+
+      {% if error_message %}
+        <div class="alert alert-error login-alert" role="alert">
+          {{ error_message }}
+        </div>
+      {% endif %}
+
+      {% if not has_admins %}
+        <div class="alert alert-warning login-alert" role="status">
+          <strong>No admin account created yet.</strong>
+          <p>
+            Create your first admin account using the one-time setup page or by running
+            <code>.\venv\Scripts\python.exe create_admin.py</code> in PowerShell.
+          </p>
+          <p style="margin-top: 0.65rem;">
+            <a href="{{ url_for('setup_first_admin') }}" class="btn btn-secondary btn-sm">
+              Create First Admin Account
+            </a>
+          </p>
+        </div>
+      {% endif %}
+
+      <form method="post" action="{{ url_for('login') }}" class="login-form" novalidate>
+        {% if next_url %}
+          <input type="hidden" name="next" value="{{ next_url }}" />
+        {% endif %}
+
+        <div class="form-group">
+          <label for="username" class="form-label">Username</label>
+          <input
+            type="text"
+            id="username"
+            name="username"
+            class="form-input"
+            autocomplete="username"
+            required
+            autofocus
+            placeholder="Enter admin username"
+          />
+        </div>
+
+        <div class="form-group">
+          <label for="password" class="form-label">Password</label>
+          <input
+            type="password"
+            id="password"
+            name="password"
+            class="form-input"
+            autocomplete="current-password"
+            required
+            placeholder="Enter admin password"
+          />
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-full">
+          Sign In to Admin Dashboard
+        </button>
+      </form>
+    </div>
+  </section>
+</div>
+{% endblock %}

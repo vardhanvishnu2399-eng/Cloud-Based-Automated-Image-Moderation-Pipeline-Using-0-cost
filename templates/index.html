@@ -1,0 +1,221 @@
+{% extends "base.html" %}
+
+{% block content %}
+<section class="intro-banner" aria-label="Pipeline Overview">
+  <p class="intro-text">
+    Select an image to preview it and run private, local CPU image safety moderation via
+    <strong>Falconsai/nsfw_image_detection</strong>. Uploaded images stay in memory on your
+    device—only moderation metadata is recorded in SQLite. AWS Rekognition and paid cloud APIs are
+    not connected.
+  </p>
+</section>
+
+<div class="workspace-grid">
+  <!-- Left Column: Upload & Preview -->
+  <section class="card" aria-labelledby="upload-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="upload-heading" class="card-title">1. Image Upload &amp; Preview</h2>
+        <p class="card-subtitle">
+          Supported formats: PNG, JPG, JPEG, WEBP, GIF (up to 10 MB)
+        </p>
+      </div>
+      <button type="button" id="clearImageBtn" class="btn btn-ghost btn-sm" hidden>
+        Remove Image
+      </button>
+    </div>
+
+    <div class="card-body">
+      <input
+        type="file"
+        id="imageInput"
+        name="image"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        class="sr-only"
+      />
+
+      <!-- Dropzone / Upload Trigger -->
+      <div
+        id="dropZone"
+        class="drop-zone"
+        tabindex="0"
+        role="button"
+        aria-label="Upload an image by clicking or dragging and dropping"
+      >
+        <div class="drop-zone__icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75">
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"
+            />
+          </svg>
+        </div>
+        <p class="drop-zone__title">Drag &amp; drop an image here</p>
+        <p class="drop-zone__hint">or choose a file from your computer</p>
+        <button type="button" id="uploadBtn" class="btn btn-secondary">
+          Upload Image
+        </button>
+      </div>
+
+      <!-- Validation Error Banner -->
+      <div id="uploadError" class="alert alert-error" role="alert" hidden></div>
+
+      <!-- Image Preview Area -->
+      <div id="previewContainer" class="preview-panel" hidden>
+        <div class="preview-frame">
+          <img id="imagePreview" src="" alt="Selected image preview" />
+        </div>
+
+        <dl class="file-meta" aria-label="Selected image details">
+          <div class="file-meta__item">
+            <dt>File Name</dt>
+            <dd id="metaFileName">—</dd>
+          </div>
+          <div class="file-meta__item">
+            <dt>File Size</dt>
+            <dd id="metaFileSize">—</dd>
+          </div>
+          <div class="file-meta__item">
+            <dt>Dimensions</dt>
+            <dd id="metaDimensions">—</dd>
+          </div>
+          <div class="file-meta__item">
+            <dt>Type</dt>
+            <dd id="metaFileType">—</dd>
+          </div>
+        </dl>
+      </div>
+
+      <!-- Action Bar -->
+      <div class="action-bar">
+        <button type="button" id="changeImageBtn" class="btn btn-secondary" hidden>
+          Choose Another Image
+        </button>
+        <button type="button" id="checkImageBtn" class="btn btn-primary">
+          Check Image
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Right Column: Moderation Results -->
+  <section class="card" aria-labelledby="results-heading">
+    <div class="card-header">
+      <div>
+        <h2 id="results-heading" class="card-title">2. Moderation Results</h2>
+        <p class="card-subtitle">
+          Automated safety classification and label confidence summary
+        </p>
+      </div>
+      <span id="resultsBadge" class="badge badge-idle">Waiting for Image</span>
+    </div>
+
+    <div class="card-body">
+      <!-- Empty State -->
+      <div id="resultsEmpty" class="results-empty">
+        <div class="results-empty__icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+            />
+          </svg>
+        </div>
+        <h3>No Image Checked Yet</h3>
+        <p>
+          Upload an image on the left to preview it, then click
+          <strong>Check Image</strong> to run local AI moderation.
+        </p>
+        <div class="placeholder-note">
+          Runs locally on CPU using <strong>Falconsai/nsfw_image_detection</strong> (not AWS
+          Rekognition). Uncertain scores are sent to <strong>Manual Review</strong>.
+        </div>
+      </div>
+
+      <!-- Active Moderation Results State -->
+      <div id="resultsContent" class="results-content" hidden>
+        <div id="resultsBanner" class="alert alert-info">
+          <strong id="resultsBannerTitle">Local AI Moderation Result</strong>
+          <p id="resultsBannerMessage">
+            Analyzed locally using Falconsai/nsfw_image_detection (not AWS Rekognition).
+          </p>
+        </div>
+
+        <div class="summary-grid">
+          <div class="summary-tile">
+            <span class="summary-tile__label">Decision</span>
+            <span id="resultDecision" class="summary-tile__value">—</span>
+          </div>
+          <div class="summary-tile">
+            <span class="summary-tile__label">Moderation Engine</span>
+            <span id="resultEngine" class="summary-tile__value">Local AI (Not AWS)</span>
+          </div>
+          <div class="summary-tile">
+            <span class="summary-tile__label">Classification Label</span>
+            <span id="resultLabel" class="summary-tile__value">—</span>
+          </div>
+          <div class="summary-tile">
+            <span class="summary-tile__label">Confidence Score</span>
+            <span id="resultConfidence" class="summary-tile__value">—</span>
+          </div>
+        </div>
+
+        <div class="labels-section">
+          <h3 class="labels-section__title">
+            Local Model Breakdown (Falconsai/nsfw_image_detection)
+          </h3>
+          <ul class="label-list">
+            <li class="label-row">
+              <span>Normal (Safe) Probability</span>
+              <span id="scoreNormal" class="label-tag">—</span>
+            </li>
+            <li class="label-row">
+              <span>NSFW (Unsafe) Probability</span>
+              <span id="scoreNsfw" class="label-tag">—</span>
+            </li>
+            <li class="label-row">
+              <span>Verified Image Details</span>
+              <span id="resultImageInfo" class="label-tag">—</span>
+            </li>
+            <li class="label-row">
+              <span>AWS Rekognition</span>
+              <span class="label-tag">Not Connected</span>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- Pipeline Stages Footer Card -->
+<section class="pipeline-strip" aria-label="Pipeline Stages">
+  <div class="pipeline-step pipeline-step--active">
+    <span class="pipeline-step__num">01</span>
+    <div>
+      <h3>Upload &amp; Preview</h3>
+      <p>Client-side preview &amp; Flask image validation active</p>
+    </div>
+  </div>
+  <div class="pipeline-step pipeline-step--active">
+    <span class="pipeline-step__num">02</span>
+    <div>
+      <h3>Local AI Moderation</h3>
+      <p>Falconsai/nsfw_image_detection CPU inference active</p>
+    </div>
+  </div>
+  <div class="pipeline-step">
+    <span class="pipeline-step__num">03</span>
+    <div>
+      <h3>AWS Rekognition (Optional)</h3>
+      <p>Cloud moderation labels (not connected)</p>
+    </div>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/main.js') }}"></script>
+{% endblock %}

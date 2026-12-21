@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+
+{% block title %}Moderation History — Image Moderation Pipeline{% endblock %}
+
+{% block content %}
+<section class="page-head">
+  <div>
+    <h2 class="page-heading">Moderation History</h2>
+    <p class="page-subheading">
+      Audit log of all local AI moderation checks stored in SQLite (no uploaded images are saved on
+      disk).
+    </p>
+  </div>
+  <div class="page-actions">
+    <a href="{{ url_for('dashboard') }}" class="btn btn-secondary btn-sm">Back to Dashboard</a>
+    <a href="{{ url_for('home') }}" class="btn btn-primary btn-sm">Upload New Image</a>
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-header card-header--wrap">
+    <div>
+      <h3 class="card-title">Recorded Checks ({{ records | length }})</h3>
+      <p class="card-subtitle">Filter by decision status</p>
+    </div>
+
+    <div class="filter-pills" role="navigation" aria-label="Filter moderation history by decision">
+      {% for option in ['All', 'Approved', 'Manual Review', 'Flagged'] %}
+        <a
+          href="{{ url_for('history', decision=option) if option != 'All' else url_for('history') }}"
+          class="filter-pill {% if selected_decision == option %}is-active{% endif %}"
+        >
+          {{ option }}
+        </a>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="card-body card-body--flush">
+    {% if not records %}
+      <div class="table-empty">
+        <p>
+          {% if selected_decision == 'All' %}
+            No moderation records found in the SQLite database yet.
+          {% else %}
+            No records matching "{{ selected_decision }}" were found.
+          {% endif %}
+        </p>
+        <a href="{{ url_for('home') }}" class="btn btn-primary btn-sm">Upload &amp; Check an Image</a>
+      </div>
+    {% else %}
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>File</th>
+              <th>Decision</th>
+              <th>Label</th>
+              <th>Confidence</th>
+              <th>Normal / NSFW</th>
+              <th>Engine</th>
+              <th>Timestamp (UTC)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in records %}
+            <tr>
+              <td class="cell-sub">{{ row.id }}</td>
+              <td>
+                <div class="cell-primary">{{ row.filename }}</div>
+                <div class="cell-sub">
+                  {{ row.image_format }} • {{ row.width }}×{{ row.height }} px •
+                  {{ "%.1f"|format(row.size_bytes / 1024) }} KB
+                </div>
+              </td>
+              <td>
+                {% if row.decision == 'Approved' %}
+                  <span class="badge badge-verified">Approved</span>
+                {% elif row.decision == 'Flagged' %}
+                  <span class="badge badge-flagged">Flagged</span>
+                {% else %}
+                  <span class="badge badge-ready">Manual Review</span>
+                {% endif %}
+              </td>
+              <td><code>{{ row.label }}</code></td>
+              <td><strong>{{ "%.1f"|format(row.confidence * 100) }}%</strong></td>
+              <td class="cell-sub">
+                {{ "%.1f"|format(row.normal_score * 100) }}% /
+                {{ "%.1f"|format(row.nsfw_score * 100) }}%
+              </td>
+              <td class="cell-sub">{{ row.engine }}</td>
+              <td class="cell-sub">{{ row.created_at }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}
