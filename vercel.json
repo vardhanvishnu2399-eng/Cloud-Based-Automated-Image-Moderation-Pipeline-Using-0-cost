@@ -2,7 +2,8 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
     "app.py": {
-      "maxDuration": 30
+      "maxDuration": 30,
+      "excludeFiles": "{models/**,venv/**,.venv/**,*.db,.flask_secret,Dockerfile,.dockerignore}"
     }
   }
 }

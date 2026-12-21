@@ -40,6 +40,16 @@ except ImportError:
     AutoModelForImageClassification = None
     HAS_LOCAL_TORCH = False
 
+try:
+    from nudenet import NudeDetector
+    import numpy as np
+
+    HAS_NUDENET = True
+except ImportError:
+    NudeDetector = None
+    np = None
+    HAS_NUDENET = False
+
 BASE_DIR = Path(__file__).resolve().parent
 IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
 STORAGE_DIR = Path("/tmp") if IS_VERCEL else BASE_DIR
@@ -90,6 +100,23 @@ FLAGGED_MIN_NSFW_CONFIDENCE = 0.70
 _model_lock = threading.Lock()
 _processor = None
 _model = None
+_nudenet_detector = None
+
+NUDENET_EXPLICIT_CLASSES = {
+    "FEMALE_GENITALIA_EXPOSED",
+    "MALE_GENITALIA_EXPOSED",
+    "FEMALE_BREAST_EXPOSED",
+    "BUTTOCKS_EXPOSED",
+    "ANUS_EXPOSED",
+}
+NUDENET_REVIEW_CLASSES = {
+    "FEMALE_BREAST_COVERED",
+    "FEMALE_GENITALIA_COVERED",
+    "BUTTOCKS_COVERED",
+    "ANUS_COVERED",
+    "MALE_BREAST_EXPOSED",
+    "BELLY_EXPOSED",
+}
 
 
 def get_db() -> sqlite3.Connection:
@@ -492,10 +519,64 @@ def run_hf_inference_api(image: Image.Image) -> dict:
     return build_moderation_result(scores.get("normal", 0.0), scores.get("nsfw", 0.0))
 
 
+def get_nudenet_detector():
+    """Lazily load and cache the lightweight NudeNet 320n ONNX detector."""
+    global _nudenet_detector
+    if _nudenet_detector is not None:
+        return _nudenet_detector
+
+    with _model_lock:
+        if _nudenet_detector is None:
+            _nudenet_detector = NudeDetector()
+    return _nudenet_detector
+
+
+def run_nudenet_moderation(image: Image.Image) -> dict:
+    """Run in-process ONNX moderation via NudeNet without external APIs."""
+    detector = get_nudenet_detector()
+    rgb_image = image.convert("RGB")
+    buf = BytesIO()
+    rgb_image.save(buf, format="JPEG", quality=92)
+    try:
+        detections = detector.detect(buf.getvalue())
+    except TypeError:
+        bgr_array = np.array(rgb_image)[:, :, ::-1]
+        detections = detector.detect(bgr_array)
+
+    max_explicit = max(
+        (
+            float(d.get("score", 0.0))
+            for d in detections
+            if d.get("class") in NUDENET_EXPLICIT_CLASSES
+        ),
+        default=0.0,
+    )
+    max_review = max(
+        (
+            float(d.get("score", 0.0))
+            for d in detections
+            if d.get("class") in NUDENET_REVIEW_CLASSES
+        ),
+        default=0.0,
+    )
+
+    if max_explicit >= 0.60:
+        nsfw_score = min(1.0, max(0.70, max_explicit))
+    elif max_explicit >= 0.25 or max_review >= 0.45:
+        nsfw_score = min(0.69, max(0.35, max_explicit, max_review * 0.6))
+    else:
+        nsfw_score = min(0.10, max(max_explicit, max_review * 0.2))
+
+    normal_score = max(0.0, 1.0 - nsfw_score)
+    return build_moderation_result(normal_score, nsfw_score)
+
+
 def moderate_image(image: Image.Image) -> tuple[dict, str]:
-    """Use local PyTorch CPU inference when installed, otherwise Hugging Face Inference API."""
+    """Use local PyTorch locally, NudeNet ONNX on Vercel, or HF API as final fallback."""
     if HAS_LOCAL_TORCH and not IS_VERCEL:
         return run_local_moderation(image), f"Local AI Moderation ({MODEL_ID})"
+    if HAS_NUDENET:
+        return run_nudenet_moderation(image), "Local ONNX AI Moderation (NudeNet 320n)"
     return run_hf_inference_api(image), f"Hugging Face Inference API ({MODEL_ID})"
 
 
