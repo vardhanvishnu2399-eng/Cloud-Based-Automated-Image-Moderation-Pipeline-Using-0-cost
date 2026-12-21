@@ -30,6 +30,16 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 
 try:
+    import psycopg
+    from psycopg.rows import dict_row
+
+    HAS_PSYCOPG = True
+except ImportError:
+    psycopg = None
+    dict_row = None
+    HAS_PSYCOPG = False
+
+try:
     import torch
     from transformers import AutoImageProcessor, AutoModelForImageClassification
 
@@ -70,6 +80,31 @@ class ModerationServiceError(Exception):
         self.status_code = status_code
 
 
+def get_database_url() -> str:
+    """Return configured Postgres URL from Vercel/standard environment variables if present."""
+    raw = (
+        os.environ.get("DATABASE_URL")
+        or os.environ.get("POSTGRES_URL")
+        or os.environ.get("POSTGRES_PRISMA_URL")
+        or ""
+    ).strip()
+    if raw.startswith("postgres://"):
+        raw = raw.replace("postgres://", "postgresql://", 1)
+    return raw
+
+
+def use_postgres() -> bool:
+    """Return True when a Postgres connection string and psycopg driver are available."""
+    return bool(get_database_url() and HAS_PSYCOPG)
+
+
+def adapt_sql(query: str) -> str:
+    """Convert SQLite '?' placeholders to PostgreSQL '%s' placeholders when using Postgres."""
+    if use_postgres():
+        return query.replace("?", "%s")
+    return query
+
+
 def load_or_create_secret_key() -> str:
     """Load secret key from env or local generated key file without hardcoding secrets."""
     env_key = os.environ.get("FLASK_SECRET_KEY")
@@ -97,6 +132,9 @@ VALID_DECISIONS = {"Approved", "Flagged", "Manual Review"}
 APPROVED_MIN_NORMAL_CONFIDENCE = 0.85
 FLAGGED_MIN_NSFW_CONFIDENCE = 0.70
 
+_db_lock = threading.Lock()
+_db_initialized_target = None
+
 _model_lock = threading.Lock()
 _processor = None
 _model = None
@@ -119,62 +157,99 @@ NUDENET_REVIEW_CLASSES = {
 }
 
 
-def get_db() -> sqlite3.Connection:
-    """Return a per-request SQLite connection configured with dict-like rows."""
+def open_raw_db_connection():
+    """Open a new SQLite or PostgreSQL connection depending on environment configuration."""
+    db_url = get_database_url()
+    if db_url and HAS_PSYCOPG:
+        return psycopg.connect(db_url, row_factory=dict_row)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def get_db():
+    """Return a per-request database connection."""
     if "db" not in g:
-        conn = sqlite3.connect(DB_PATH)
-        conn.row_factory = sqlite3.Row
-        g.db = conn
+        g.db = open_raw_db_connection()
     return g.db
 
 
 @app.teardown_appcontext
 def close_db(_exception=None):
-    """Close the per-request SQLite connection if opened."""
+    """Close the per-request database connection if opened."""
     conn = g.pop("db", None)
     if conn is not None:
         conn.close()
 
 
-def init_db():
-    """Create SQLite moderation_logs and admins tables if they do not exist."""
-    with closing(sqlite3.connect(DB_PATH)) as conn:
-        with conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS moderation_logs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    filename TEXT NOT NULL,
-                    image_format TEXT NOT NULL,
-                    width INTEGER NOT NULL,
-                    height INTEGER NOT NULL,
-                    size_bytes INTEGER NOT NULL,
-                    decision TEXT NOT NULL,
-                    label TEXT NOT NULL,
-                    confidence REAL NOT NULL,
-                    normal_score REAL NOT NULL,
-                    nsfw_score REAL NOT NULL,
-                    engine TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS admins (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT NOT NULL UNIQUE,
-                    password_hash TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
+def db_fetch_one(query: str, params: tuple = ()):
+    """Execute a SELECT query and return one row as a dict or None."""
+    conn = get_db()
+    with closing(conn.cursor()) as cur:
+        cur.execute(adapt_sql(query), params)
+        row = cur.fetchone()
+    return dict(row) if row is not None else None
+
+
+def db_fetch_all(query: str, params: tuple = ()) -> list[dict]:
+    """Execute a SELECT query and return all rows as a list of dicts."""
+    conn = get_db()
+    with closing(conn.cursor()) as cur:
+        cur.execute(adapt_sql(query), params)
+        rows = cur.fetchall()
+    return [dict(row) for row in rows]
+
+
+def init_db(force: bool = False):
+    """Create moderation_logs and admins tables in PostgreSQL or SQLite if missing."""
+    global _db_initialized_target
+    target = get_database_url() if use_postgres() else str(DB_PATH)
+    if not force and _db_initialized_target == target:
+        return
+
+    with _db_lock:
+        if not force and _db_initialized_target == target:
+            return
+        id_col = "SERIAL PRIMARY KEY" if use_postgres() else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        with closing(open_raw_db_connection()) as conn:
+            with conn:
+                with closing(conn.cursor()) as cur:
+                    cur.execute(
+                        f"""
+                        CREATE TABLE IF NOT EXISTS moderation_logs (
+                            id {id_col},
+                            filename TEXT NOT NULL,
+                            image_format TEXT NOT NULL,
+                            width INTEGER NOT NULL,
+                            height INTEGER NOT NULL,
+                            size_bytes INTEGER NOT NULL,
+                            decision TEXT NOT NULL,
+                            label TEXT NOT NULL,
+                            confidence REAL NOT NULL,
+                            normal_score REAL NOT NULL,
+                            nsfw_score REAL NOT NULL,
+                            engine TEXT NOT NULL,
+                            created_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    cur.execute(
+                        f"""
+                        CREATE TABLE IF NOT EXISTS admins (
+                            id {id_col},
+                            username TEXT NOT NULL UNIQUE,
+                            password_hash TEXT NOT NULL,
+                            created_at TEXT NOT NULL
+                        )
+                        """
+                    )
+        _db_initialized_target = target
 
 
 def create_admin_account(
     username: str, password: str, only_if_empty: bool = False
 ) -> None:
-    """Create a hashed admin account in SQLite without storing plaintext passwords."""
+    """Create a hashed admin account without storing plaintext passwords."""
     clean_username = username.strip()
     if len(clean_username) < 3:
         raise ValueError("Username must be at least 3 characters long.")
@@ -185,35 +260,54 @@ def create_admin_account(
     created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     password_hash = generate_password_hash(password)
 
-    with closing(sqlite3.connect(DB_PATH)) as conn:
-        conn.isolation_level = None
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            if only_if_empty:
-                count = conn.execute("SELECT COUNT(*) FROM admins").fetchone()[0]
-                if count > 0:
-                    raise PermissionError(
-                        "An admin account already exists. Public registration is disabled."
+    with closing(open_raw_db_connection()) as conn:
+        if use_postgres():
+            with conn.transaction():
+                with closing(conn.cursor()) as cur:
+                    cur.execute("LOCK TABLE admins IN EXCLUSIVE MODE")
+                    if only_if_empty:
+                        cur.execute("SELECT COUNT(*) AS cnt FROM admins")
+                        if cur.fetchone()["cnt"] > 0:
+                            raise PermissionError(
+                                "An admin account already exists. Public registration is disabled."
+                            )
+                    cur.execute(
+                        "SELECT id FROM admins WHERE username = %s", (clean_username,)
                     )
-            existing = conn.execute(
-                "SELECT id FROM admins WHERE username = ?", (clean_username,)
-            ).fetchone()
-            if existing is not None:
-                raise ValueError(f"Admin username '{clean_username}' already exists.")
-            conn.execute(
-                "INSERT INTO admins (username, password_hash, created_at) VALUES (?, ?, ?)",
-                (clean_username, password_hash, created_at),
-            )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
+                    if cur.fetchone() is not None:
+                        raise ValueError(f"Admin username '{clean_username}' already exists.")
+                    cur.execute(
+                        "INSERT INTO admins (username, password_hash, created_at) VALUES (%s, %s, %s)",
+                        (clean_username, password_hash, created_at),
+                    )
+        else:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if only_if_empty:
+                    count = conn.execute("SELECT COUNT(*) FROM admins").fetchone()[0]
+                    if count > 0:
+                        raise PermissionError(
+                            "An admin account already exists. Public registration is disabled."
+                        )
+                existing = conn.execute(
+                    "SELECT id FROM admins WHERE username = ?", (clean_username,)
+                ).fetchone()
+                if existing is not None:
+                    raise ValueError(f"Admin username '{clean_username}' already exists.")
+                conn.execute(
+                    "INSERT INTO admins (username, password_hash, created_at) VALUES (?, ?, ?)",
+                    (clean_username, password_hash, created_at),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
 
 def has_admin_accounts() -> bool:
-    """Return True if at least one admin account exists in SQLite."""
-    row = get_db().execute("SELECT 1 FROM admins LIMIT 1").fetchone()
-    return row is not None
+    """Return True if at least one admin account exists."""
+    return db_fetch_one("SELECT 1 AS present FROM admins LIMIT 1") is not None
 
 
 def get_current_admin():
@@ -221,13 +315,13 @@ def get_current_admin():
     admin_id = session.get("admin_id")
     if not admin_id:
         return None
-    row = get_db().execute(
+    row = db_fetch_one(
         "SELECT id, username, created_at FROM admins WHERE id = ?", (admin_id,)
-    ).fetchone()
+    )
     if row is None:
         session.clear()
         return None
-    return dict(row)
+    return row
 
 
 def is_safe_next_url(target: str | None) -> bool:
@@ -260,19 +354,53 @@ def admin_required(view_func):
 
 @app.context_processor
 def inject_auth_context():
-    """Expose authenticated admin metadata to all Jinja2 templates."""
+    """Expose authenticated admin metadata and storage status to all templates."""
     try:
         init_db()
         current_admin = get_current_admin()
-    except sqlite3.Error:
+    except Exception:
         current_admin = None
-    return {"current_admin": current_admin}
+    return {
+        "current_admin": current_admin,
+        "ephemeral_storage": IS_VERCEL and not use_postgres(),
+    }
 
 
 def record_moderation_result(file_meta: dict, moderation: dict, engine: str) -> tuple[int, str]:
-    """Insert a privacy-safe moderation record (no raw image bytes) into SQLite."""
+    """Insert a privacy-safe moderation record (no raw image bytes) into the database."""
     created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     db = get_db()
+    params = (
+        file_meta["filename"],
+        file_meta["format"],
+        file_meta["width"],
+        file_meta["height"],
+        file_meta["size_bytes"],
+        moderation["decision"],
+        moderation["label"],
+        moderation["confidence"],
+        moderation["scores"]["normal"],
+        moderation["scores"]["nsfw"],
+        engine,
+        created_at,
+    )
+    if use_postgres():
+        with closing(db.cursor()) as cur:
+            cur.execute(
+                """
+                INSERT INTO moderation_logs (
+                    filename, image_format, width, height, size_bytes,
+                    decision, label, confidence, normal_score, nsfw_score,
+                    engine, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                params,
+            )
+            record_id = int(cur.fetchone()["id"])
+        db.commit()
+        return record_id, created_at
+
     cursor = db.execute(
         """
         INSERT INTO moderation_logs (
@@ -281,29 +409,15 @@ def record_moderation_result(file_meta: dict, moderation: dict, engine: str) -> 
             engine, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (
-            file_meta["filename"],
-            file_meta["format"],
-            file_meta["width"],
-            file_meta["height"],
-            file_meta["size_bytes"],
-            moderation["decision"],
-            moderation["label"],
-            moderation["confidence"],
-            moderation["scores"]["normal"],
-            moderation["scores"]["nsfw"],
-            engine,
-            created_at,
-        ),
+        params,
     )
     db.commit()
     return cursor.lastrowid, created_at
 
 
 def get_dashboard_data() -> dict:
-    """Fetch real aggregate counts and recent moderation activity from SQLite."""
-    db = get_db()
-    counts_row = db.execute(
+    """Fetch real aggregate counts and recent moderation activity from the database."""
+    counts_row = db_fetch_one(
         """
         SELECT
             COUNT(*) AS total,
@@ -312,9 +426,9 @@ def get_dashboard_data() -> dict:
             COALESCE(SUM(CASE WHEN decision = 'Manual Review' THEN 1 ELSE 0 END), 0) AS manual_review
         FROM moderation_logs
         """
-    ).fetchone()
+    ) or {"total": 0, "approved": 0, "flagged": 0, "manual_review": 0}
 
-    recent_rows = db.execute(
+    recent_rows = db_fetch_all(
         """
         SELECT
             id, filename, image_format, width, height, size_bytes,
@@ -324,29 +438,23 @@ def get_dashboard_data() -> dict:
         ORDER BY id DESC
         LIMIT 8
         """
-    ).fetchall()
-
-    total = int(counts_row["total"])
-    approved = int(counts_row["approved"])
-    flagged = int(counts_row["flagged"])
-    manual_review = int(counts_row["manual_review"])
+    )
 
     return {
         "stats": {
-            "total": total,
-            "approved": approved,
-            "flagged": flagged,
-            "manual_review": manual_review,
+            "total": int(counts_row["total"]),
+            "approved": int(counts_row["approved"]),
+            "flagged": int(counts_row["flagged"]),
+            "manual_review": int(counts_row["manual_review"]),
         },
-        "recent_activity": [dict(row) for row in recent_rows],
+        "recent_activity": recent_rows,
     }
 
 
 def get_moderation_history(decision_filter: str | None = None, limit: int = 100) -> list[dict]:
-    """Fetch moderation history rows from SQLite, optionally filtered by decision."""
-    db = get_db()
+    """Fetch moderation history rows from the database, optionally filtered by decision."""
     if decision_filter in VALID_DECISIONS:
-        rows = db.execute(
+        return db_fetch_all(
             """
             SELECT
                 id, filename, image_format, width, height, size_bytes,
@@ -358,21 +466,19 @@ def get_moderation_history(decision_filter: str | None = None, limit: int = 100)
             LIMIT ?
             """,
             (decision_filter, limit),
-        ).fetchall()
-    else:
-        rows = db.execute(
-            """
-            SELECT
-                id, filename, image_format, width, height, size_bytes,
-                decision, label, confidence, normal_score, nsfw_score,
-                engine, created_at
-            FROM moderation_logs
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
-    return [dict(row) for row in rows]
+        )
+    return db_fetch_all(
+        """
+        SELECT
+            id, filename, image_format, width, height, size_bytes,
+            decision, label, confidence, normal_score, nsfw_score,
+            engine, created_at
+        FROM moderation_logs
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (limit,),
+    )
 
 
 def is_allowed_file(filename: str) -> bool:
@@ -453,72 +559,6 @@ def run_local_moderation(image: Image.Image) -> dict:
     return build_moderation_result(scores.get("normal", 0.0), scores.get("nsfw", 0.0))
 
 
-def run_hf_inference_api(image: Image.Image) -> dict:
-    """Run moderation via Hugging Face free Inference Router when torch is unavailable (Vercel)."""
-    hf_token = (os.environ.get("HF_TOKEN") or "").strip()
-    if not hf_token:
-        raise ModerationServiceError(
-            "HF_TOKEN environment variable is not configured. Add a free Hugging Face Access Token "
-            "in your Vercel Project Settings -> Environment Variables.",
-            status_code=503,
-        )
-
-    buf = BytesIO()
-    image.convert("RGB").save(buf, format="JPEG", quality=92)
-    req = urllib.request.Request(
-        HF_ROUTER_URL,
-        data=buf.getvalue(),
-        headers={
-            "Authorization": f"Bearer {hf_token}",
-            "Content-Type": "image/jpeg",
-        },
-        method="POST",
-    )
-
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        if exc.code == 503:
-            raise ModerationServiceError(
-                "The Hugging Face model is warming up. Please click Check Image again in a few seconds.",
-                status_code=503,
-            ) from exc
-        if exc.code in (401, 403):
-            raise ModerationServiceError(
-                "HF_TOKEN was rejected by Hugging Face. Check that your token has Inference Providers permission.",
-                status_code=502,
-            ) from exc
-        raise ModerationServiceError(
-            f"Hugging Face Inference API returned HTTP {exc.code}.",
-            status_code=502,
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise ModerationServiceError(
-            "Unable to reach Hugging Face Inference API.",
-            status_code=502,
-        ) from exc
-
-    if not isinstance(payload, list):
-        raise ModerationServiceError(
-            "Unexpected response format from Hugging Face Inference API.",
-            status_code=502,
-        )
-
-    scores = {}
-    for item in payload:
-        if isinstance(item, dict) and "label" in item and "score" in item:
-            scores[str(item["label"]).lower()] = float(item["score"])
-
-    if "normal" not in scores and "nsfw" not in scores:
-        raise ModerationServiceError(
-            "Hugging Face Inference API did not return normal/nsfw classification scores.",
-            status_code=502,
-        )
-
-    return build_moderation_result(scores.get("normal", 0.0), scores.get("nsfw", 0.0))
-
-
 def get_nudenet_detector():
     """Lazily load and cache the lightweight NudeNet 320n ONNX detector."""
     global _nudenet_detector
@@ -569,6 +609,66 @@ def run_nudenet_moderation(image: Image.Image) -> dict:
 
     normal_score = max(0.0, 1.0 - nsfw_score)
     return build_moderation_result(normal_score, nsfw_score)
+
+
+def run_hf_inference_api(image: Image.Image) -> dict:
+    """Run moderation via Hugging Face Inference Router when local engines are unavailable."""
+    hf_token = (os.environ.get("HF_TOKEN") or "").strip()
+    if not hf_token:
+        raise ModerationServiceError(
+            "HF_TOKEN environment variable is not configured.",
+            status_code=503,
+        )
+
+    buf = BytesIO()
+    image.convert("RGB").save(buf, format="JPEG", quality=92)
+    req = urllib.request.Request(
+        HF_ROUTER_URL,
+        data=buf.getvalue(),
+        headers={
+            "Authorization": f"Bearer {hf_token}",
+            "Content-Type": "image/jpeg",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 503:
+            raise ModerationServiceError(
+                "The Hugging Face model is warming up. Please click Check Image again in a few seconds.",
+                status_code=503,
+            ) from exc
+        raise ModerationServiceError(
+            f"Hugging Face Inference API returned HTTP {exc.code}.",
+            status_code=502,
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise ModerationServiceError(
+            "Unable to reach Hugging Face Inference API.",
+            status_code=502,
+        ) from exc
+
+    if not isinstance(payload, list):
+        raise ModerationServiceError(
+            "Unexpected response format from Hugging Face Inference API.",
+            status_code=502,
+        )
+
+    scores = {}
+    for item in payload:
+        if isinstance(item, dict) and "label" in item and "score" in item:
+            scores[str(item["label"]).lower()] = float(item["score"])
+
+    if "normal" not in scores and "nsfw" not in scores:
+        raise ModerationServiceError(
+            "Hugging Face Inference API did not return normal/nsfw classification scores.",
+            status_code=502,
+        )
+
+    return build_moderation_result(scores.get("normal", 0.0), scores.get("nsfw", 0.0))
 
 
 def moderate_image(image: Image.Image) -> tuple[dict, str]:
@@ -650,7 +750,7 @@ def setup_first_admin():
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    """Authenticate an admin user using hashed passwords stored in SQLite."""
+    """Authenticate an admin user using hashed passwords stored in the database."""
     init_db()
     if get_current_admin() is not None:
         return redirect(url_for("dashboard"))
@@ -665,10 +765,10 @@ def login():
         if not username or not password:
             error_message = "Please enter both username and password."
         else:
-            admin = get_db().execute(
+            admin = db_fetch_one(
                 "SELECT id, username, password_hash FROM admins WHERE username = ?",
                 (username,),
-            ).fetchone()
+            )
             if admin is None or not check_password_hash(admin["password_hash"], password):
                 error_message = "Invalid username or password."
             else:
@@ -699,7 +799,7 @@ def logout():
 @app.route("/dashboard")
 @admin_required
 def dashboard():
-    """Render the protected Admin Dashboard populated directly from SQLite."""
+    """Render the protected Admin Dashboard populated directly from the database."""
     data = get_dashboard_data()
     return render_template(
         "dashboard.html",
@@ -712,7 +812,7 @@ def dashboard():
 @app.route("/history")
 @admin_required
 def history():
-    """Render the protected Moderation History log from SQLite."""
+    """Render the protected Moderation History log from the database."""
     selected_decision = request.args.get("decision", "All")
     decision_filter = selected_decision if selected_decision in VALID_DECISIONS else None
     records = get_moderation_history(decision_filter=decision_filter)
@@ -727,13 +827,13 @@ def history():
 @app.route("/api/stats")
 @admin_required
 def api_stats():
-    """Return real-time SQLite moderation statistics and recent activity as JSON."""
+    """Return real-time moderation statistics and recent activity as JSON."""
     return jsonify(get_dashboard_data())
 
 
 @app.route("/upload", methods=["POST"])
 def upload_image():
-    """Validate an uploaded image in memory, run moderation, and log metadata to SQLite."""
+    """Validate an uploaded image in memory, run moderation, and log metadata."""
     init_db()
 
     if "image" not in request.files:
@@ -793,9 +893,9 @@ def upload_image():
 
     try:
         record_id, created_at = record_moderation_result(file_meta, moderation, engine)
-    except sqlite3.Error:
+    except Exception:
         return (
-            jsonify({"error": "Failed to store moderation result in the local database."}),
+            jsonify({"error": "Failed to store moderation result in the database."}),
             500,
         )
 
@@ -804,9 +904,7 @@ def upload_image():
             "status": "moderated",
             "engine": engine,
             "aws_connected": False,
-            "message": (
-                f"Analyzed using {engine}. AWS Rekognition is not connected."
-            ),
+            "message": f"Analyzed using {engine}. AWS Rekognition is not connected.",
             "record_id": record_id,
             "created_at": created_at,
             "moderation": moderation,

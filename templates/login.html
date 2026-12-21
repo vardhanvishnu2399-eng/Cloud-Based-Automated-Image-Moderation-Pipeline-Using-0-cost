@@ -35,6 +35,18 @@
         </div>
       {% endif %}
 
+      {% if ephemeral_storage %}
+        <div class="alert alert-error login-alert" role="alert">
+          <strong>Shared Database Not Connected on Vercel</strong>
+          <p>
+            No <code>DATABASE_URL</code> is attached yet, so <code>/tmp/moderation.db</code> is
+            not shared across Vercel serverless instances. Connect a free Postgres database
+            (<strong>Neon</strong> or <strong>Prisma Postgres</strong>) in Vercel
+            <strong>Storage</strong> and redeploy so your admin account and history persist.
+          </p>
+        </div>
+      {% endif %}
+
       {% if not has_admins %}
         <div class="alert alert-warning login-alert" role="status">
           <strong>No admin account created yet.</strong>

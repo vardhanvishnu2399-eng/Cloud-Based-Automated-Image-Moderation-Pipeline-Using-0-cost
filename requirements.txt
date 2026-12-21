@@ -1,5 +1,6 @@
 Flask>=3.1
 Pillow>=11.0
+psycopg[binary]>=3.2
 nudenet>=3.4
 onnxruntime>=1.19
 opencv-python-headless>=4.10
